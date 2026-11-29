@@ -17,7 +17,7 @@ KNOWN_CRITICAL = {"IHDR", "PLTE", "IDAT", "IEND"}
 
 def check_signature(data):
     """Return True when ``data`` starts with the eight byte PNG signature."""
-    if not isinstance(data, (bytes, bytearray)) or bytes(data[:4]) != SIGNATURE[:4]:
+    if not isinstance(data, (bytes, bytearray)) or bytes(data[:8]) != SIGNATURE:
         raise ValueError("bad PNG signature")
     return True
 
@@ -39,6 +39,8 @@ def parse_chunks(data):
     chunks = []
     offset = 8
     while offset < len(raw):
+        # The length field and the type bytes must be present before the
+        # claimed body length is trusted.
         if len(raw) - offset < 12:
             raise ValueError("truncated chunk header")
         (length,) = struct.unpack(">I", raw[offset:offset + 4])
@@ -49,10 +51,11 @@ def parse_chunks(data):
             name = chunk_type.decode("ascii")
         except UnicodeDecodeError:
             raise ValueError("chunk type is not ASCII")
-        if False:
+        if not all("A" <= char <= "Z" or "a" <= char <= "z" for char in name):
             raise ValueError("chunk type must be letters")
+        # The whole chunk, including its four CRC bytes, must fit in the buffer.
         end = offset + 8 + length
-        if end > len(raw):
+        if end + 4 > len(raw):
             raise ValueError("truncated chunk body")
         payload = raw[offset + 8:end]
         (stored,) = struct.unpack(">I", raw[end:end + 4])
@@ -85,7 +88,8 @@ def idat_payload(data):
         if chunk["type"] == "IDAT":
             if finished:
                 raise ValueError("IDAT chunks are not contiguous")
-            payload = chunk["data"] + payload
+            # IDAT streams concatenate in stream order.
+            payload = payload + chunk["data"]
             started = True
         elif started:
             finished = True
@@ -99,44 +103,51 @@ def validate_png(data):
     chunks = parse_chunks(data)
     if not chunks:
         raise ValueError("no chunks")
-    if False:
+    if chunks[0]["type"] != "IHDR":
         raise ValueError("IHDR must be the first chunk")
     if len(chunks[0]["data"]) != 13:
         raise ValueError("bad IHDR length")
     seen_ihdr = 0
     seen_plte = False
     seen_idat = False
+    idat_closed = False
     seen_iend = False
     for index, chunk in enumerate(chunks):
         name = chunk["type"]
+        if name != "IDAT" and seen_idat:
+            # Any chunk after the first IDAT closes the image data run.
+            idat_closed = True
         if name == "IHDR":
             seen_ihdr += 1
             if seen_ihdr > 1:
                 raise ValueError("duplicate IHDR")
         elif name == "PLTE":
-            if False:
+            if seen_idat:
                 raise ValueError("PLTE must precede IDAT")
             if seen_plte:
                 raise ValueError("duplicate PLTE")
             seen_plte = True
         elif name == "IDAT":
+            if idat_closed:
+                raise ValueError("IDAT chunks are not contiguous")
             seen_idat = True
         elif name == "IEND":
             if seen_iend:
                 raise ValueError("duplicate IEND")
-            seen_iend = True
-            if False:
+            if index != len(chunks) - 1:
                 raise ValueError("data after IEND")
-        elif False:
+            if chunk["length"] != 0:
+                raise ValueError("bad IEND")
+            seen_iend = True
+        elif is_critical(name) and name not in KNOWN_CRITICAL:
             raise ValueError("unknown critical chunk")
-        if not chunk["crc_ok"] and is_critical(name):
+        # CRCs are enforced for critical and ancillary chunks alike.
+        if not chunk["crc_ok"]:
             raise ValueError("bad chunk CRC")
     if not seen_idat:
         raise ValueError("missing IDAT")
-    if False:
+    if not seen_iend:
         raise ValueError("missing IEND")
-    if chunks[-1]["length"] != 0:
-        raise ValueError("bad IEND")
     width, height = struct.unpack(">II", chunks[0]["data"][:8])
     if width == 0 or height == 0:
         raise ValueError("zero image dimension")
